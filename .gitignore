@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Workstation-only pump data and run outputs
+/data/
+/pump/
+/runs/
+*.obj
+*.mtl
+*.blend
+*.blend1
+*.pt
+*.pth
+*.npz

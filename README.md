@@ -1,5 +1,19 @@
 # PNP-robotics
 
+Estimate the position and orientation of the **pump base** from a recorded RGB-D sequence on native Windows. The segmentation network locates the base. A separate pose network receives the pixels inside its mask and predicts 3D correspondences for the rigid pose fit. In the desktop viewer, choose a starting frame, draw a base outline if needed, and pick a 3D anchor to follow as the pump moves.
+
+- [Workstation setup, training, and viewer controls](WORKSTATION.md)
+- [Blender base export and coordinate checks](NEURAL_NETWORK.md)
+
+## Context for Copilot
+
+The task is **base-only pose estimation** using a 600-frame synthetic sequence. Development happens in this repository. The CAD files, captures, generated labels, model checkpoints, and reports stay on the company workstation. Use the existing captures for workstation testing and generic paths in repository examples.
+
+- The dataset is a local `pump/video/` folder. RGB, metric depth, and saved poses share six-digit frame IDs. Use the lossless 16-bit metric depth in millimeters for geometry. The colorized depth is for the viewer.
+- The only Blender output needed is `Pump_base.obj`, containing the base from `Pump.obj` in the original axes, scale, and coordinates. Blender and Isaac Sim are unnecessary for training or inference after that export. Check OBJ alignment against the saved poses before generating labels.
+- Keep the pose model isolated from pixels outside the base mask. The saved poses map pump-root coordinates to OpenCV camera coordinates in meters. Use them to create labels, score predictions, or preview an anchor in **Saved poses** mode. In **Neural network** mode the model estimates poses from RGB and metric depth.
+- Keep the data split by contiguous time blocks. The test frames are `000480–000599`. The workstation launcher exposes `prepare`, `train`, `evaluate`, `predict`, and `viewer`.
+
 The first milestone is to export the pump base in Blender so we can generate training labels from the existing RGB-D captures and saved poses. Run the export on the company Windows workstation. Keep the source CAD, captures, Blender files, and generated outputs on that workstation.
 
 ## Ask Copilot to create the Blender script
