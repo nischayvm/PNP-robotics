@@ -9,8 +9,9 @@ from tkinter import filedialog, messagebox, ttk
 import cv2
 import numpy as np
 
-from .data import STRIDE, Sequence, decode_depth, make_overlay, pixel_rays, write_json
-from .viewer_geometry import display_quaternion, fill_pose, minimum_axis_tip, project_triad
+from .data import STRIDE, Sequence, decode_depth, pixel_rays, write_json
+from .overlay import AXIS_LENGTH_MM, anchor_triad, compose_overlay, pose_readout
+from .viewer_geometry import display_quaternion, fill_pose
 
 BG = "#121821"
 PANEL = "#1b2532"
@@ -18,11 +19,6 @@ INSET = "#101722"
 FG = "#eef2f7"
 MUTED = "#a7bacb"
 ACCENT = "#66dfbd"
-AXIS_COLORS = ((255, 77, 88), (83, 227, 120), (69, 146, 255))
-AXIS_OUTLINE = (16, 23, 34)
-AXIS_LENGTH_MM = 80
-AXIS_SHIFT = 4
-AXIS_SCALE = 1 << AXIS_SHIFT
 
 
 class Viewer:
@@ -698,16 +694,7 @@ class Viewer:
         source = "—" if pose is None else (estimate or "measured")
         self.pose_source_text.set(source)
         self.copy_button.configure(state="normal" if pose is not None else "disabled")
-        quaternion = display_quaternion(pose[:3, :3]) if pose is not None else [None] * 4
-        translation = pose[:3, 3] * 1000 if pose is not None else [None] * 3
-        values = [f"{value:+.6f}" if value is not None else "—" for value in quaternion]
-        lengths = [f"{value:+.3f}" if value is not None else "—" for value in translation]
-        self.pose_text.set(
-            f"qw {values[0]:>9}  qx {values[1]:>9}\n"
-            f"qy {values[2]:>9}  qz {values[3]:>9}\n"
-            f"tx {lengths[0]:>9}  ty {lengths[1]:>9}\n"
-            f"tz {lengths[2]:>9}  (mm)"
-        )
+        self.pose_text.set(pose_readout(pose))
 
     def copy_pose(self):
         pose, _ = self.frame_pose()
@@ -725,63 +712,6 @@ class Viewer:
             return mask[np.arange(height) // STRIDE][:, np.arange(width) // STRIDE]
         return self.outline if self.current_frame() == self.seed_frame else None
 
-    def anchor_triad(self, pose):
-        if self.anchor is None or pose is None:
-            return None
-        pixels, depths = project_triad(self.sequence.k, pose, self.anchor, self.axis_length_m)
-        if not np.isfinite(pixels[0]).all():
-            return None
-        u, v = (int(round(value)) for value in pixels[0])
-        height, width = self.sequence.shape
-        if not (0 <= u < width and 0 <= v < height):
-            return None
-        occluded = self.depth is not None and 0 < self.depth[v, u] < depths[0] - 0.015
-        return pixels, depths, occluded
-
-    def draw_triad(self, image, anchor, image_shape, estimated):
-        pixels, depths, occluded = anchor
-        height, width = image.shape[:2]
-        ih, iw = image_shape
-        positions = pixels * [width / iw, height / ih]
-        origin = positions[0]
-        view = 0, 0, width * AXIS_SCALE, height * AXIS_SCALE
-        origin_fixed = tuple(np.rint(origin * AXIS_SCALE).astype(int))
-        overlay = image.copy() if occluded or estimated else image
-        for axis in np.argsort(-depths[1:]):
-            endpoint = positions[axis + 1]
-            if not np.isfinite(endpoint).all():
-                continue
-            endpoint = minimum_axis_tip(origin, endpoint)
-            target = tuple(np.rint(np.clip(endpoint * AXIS_SCALE, -10**8, 10**8)).astype(int))
-            visible, first, last = cv2.clipLine(view, origin_fixed, target)
-            if not visible or first == last:
-                continue
-            color = AXIS_COLORS[axis]
-            if target == last:
-                delta = endpoint - origin
-                length = np.hypot(*delta)
-                for ink, stroke in ((AXIS_OUTLINE, 5), (color, 3)):
-                    cv2.arrowedLine(overlay, first, last, ink, stroke, cv2.LINE_AA, AXIS_SHIFT, 9 / length)
-                label = "XYZ"[axis]
-                label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 2)
-                label_center = endpoint + delta / length * 10
-                label_origin = tuple(np.rint(label_center + [-label_size[0] / 2, label_size[1] / 2]).astype(int))
-                self.draw_axis_text(overlay, label, label_origin, color)
-            else:
-                for ink, stroke in ((AXIS_OUTLINE, 5), (color, 3)):
-                    cv2.line(overlay, first, last, ink, stroke, cv2.LINE_AA, AXIS_SHIFT)
-        cv2.circle(overlay, origin_fixed, 5 * AXIS_SCALE, AXIS_OUTLINE, -1, cv2.LINE_AA, AXIS_SHIFT)
-        cv2.circle(overlay, origin_fixed, 4 * AXIS_SCALE, (255, 255, 255), -1, cv2.LINE_AA, AXIS_SHIFT)
-        if occluded:
-            point = tuple(np.rint(origin + [7, 15]).astype(int))
-            self.draw_axis_text(overlay, "hidden", point, (255, 255, 255))
-        if overlay is not image:
-            cv2.addWeighted(overlay, 0.55, image, 0.45, 0, dst=image)
-
-    @staticmethod
-    def draw_axis_text(image, text, origin, color):
-        cv2.putText(image, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.42, AXIS_OUTLINE, 4, cv2.LINE_AA)
-        cv2.putText(image, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 2, cv2.LINE_AA)
 
     def draw(self):
         if not hasattr(self, "depth_canvas"):
@@ -790,7 +720,8 @@ class Viewer:
         pose, mask = self.frame_pose()
         pose, estimate = self.display_pose(pose)
         self.update_pose_readout(pose, estimate)
-        anchor = self.anchor_triad(pose)
+        anchor = (anchor_triad(self.sequence.k, pose, self.anchor, self.axis_length_m,
+                               self.sequence.shape, self.depth) if self.sequence is not None else None)
         visible_mask = self.base_mask(mask) if self.sequence and self.show_mask.get() else None
         for key, image in (("rgb", self.rgb), ("depth", self.depth_color)):
             canvas = getattr(self, f"{key}_canvas")
@@ -804,13 +735,8 @@ class Viewer:
             ratio = min(width / iw, height / ih)
             w, h = max(1, int(iw * ratio)), max(1, int(ih * ratio))
             x, y = (width - w) // 2, (height - h) // 2
-            if visible_mask is not None and key == "rgb":
-                image = make_overlay(image, visible_mask)
-            scaled = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA if ratio < 1 else cv2.INTER_LINEAR)
-            if estimate is not None:
-                scaled = cv2.convertScaleAbs(scaled, alpha=0.64)
-            if anchor is not None:
-                self.draw_triad(scaled, anchor, (ih, iw), estimate is not None)
+            scaled = compose_overlay(image, size=(w, h), mask=visible_mask if key == "rgb" else None,
+                                     triad=anchor, estimated=estimate is not None)
             ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + scaled.tobytes()
             photo = tk.PhotoImage(data=ppm, format="PPM")
             self.photos[key] = photo

@@ -62,3 +62,16 @@ $checkpoint = Join-Path $training 'best.pt'
 ~~~
 
 Lower `--batch-size` if training runs out of GPU memory. The split uses frames 0–359 for training, 380–459 for validation, and 480–599 for final evaluation. The saved checkpoint combines a segmentation network and a separate coordinate network. Prediction writes the pump-root-to-OpenCV-camera pose in meters, or a status explaining why a fit was unavailable. Evaluation reports mask IoU, pose error, and coverage, with mesh-mask and fixed-pose comparisons.
+
+## Export an overlay video
+
+Run `render-video` to export an H.264 MP4 without starting the viewer. Use the three `pump_root_m` values from your saved anchor as `--anchor X Y Z`. The example uses `--mesh-scale 0.001` for a mesh in millimeters. Use `--mesh-scale 1` if your OBJ is already in meters.
+
+~~~powershell
+$file = Join-Path $runs 'pump-preview.mp4'
+.\run.ps1 render-video --frames (Join-Path $sequence 'rgb') --depth-dir $depth --intrinsics (Join-Path $sequence 'cam_K.txt') --checkpoint $checkpoint --mesh $mesh --mesh-scale 0.001 --anchor 0 0 0 --start 0 --end 59 --out $file
+~~~
+
+Replace the example anchor and frame range with your values. `--frames` also accepts an RGB video such as `rgb.mp4`. Video frame IDs start at zero and the range is inclusive. Supply the aligned 16-bit depth PNGs with `--depth-dir` if they are stored elsewhere. The exporter uses available poses within the selected range to fill gaps and logs original and displayed statuses in a sibling `.log` file.
+
+Use `--no-mesh`, `--no-axes`, or `--no-readout` to hide those layers. The default is 30 fps and CUDA. Set `--device cpu` for CPU inference or `--ffmpeg <path>` if FFmpeg is outside PATH.

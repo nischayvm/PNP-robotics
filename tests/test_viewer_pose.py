@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from pump_pose.viewer import Viewer
+from pump_pose.overlay import draw_triad
 from pump_pose.viewer_geometry import (
     display_quaternion, fill_pose, interpolate_pose, minimum_axis_tip, project_triad, slerp,
 )
@@ -39,14 +40,13 @@ class ViewerPoseTest(unittest.TestCase):
         np.testing.assert_array_equal(minimum_axis_tip(origin, origin), origin)
 
     def test_occluded_and_estimated_triads_use_55_percent_opacity(self):
-        viewer = Viewer.__new__(Viewer)
         canvas = np.full((120, 120, 3), 55, dtype=np.uint8)
         pixels = np.array([[50., 50.], [60., 50.], [50., 70.], [45., 45.]])
         depths = np.array([1., 1., 1., 1.1])
         self.assertTrue(canvas.flags.c_contiguous)
         for occluded, estimated in ((False, False), (True, False), (False, True)):
             image = canvas.copy()
-            viewer.draw_triad(image, (pixels, depths, occluded), canvas.shape[:2], estimated)
+            draw_triad(image, (pixels, depths, occluded), canvas.shape[:2], estimated)
             np.testing.assert_array_equal(image[50, 50], [165] * 3 if occluded or estimated else [255] * 3)
             self.assertFalse(np.array_equal(image[50, 77], canvas[50, 77]))
 

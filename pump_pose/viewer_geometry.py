@@ -85,9 +85,12 @@ def fill_pose(frame_ids, position, get_pose, cancelled):
                 neighbor = (frame, pose)
                 break
         neighbors.append(neighbor)
-    before, after = neighbors
+    return blend_pose_neighbors(frame_ids[position], *neighbors)
+
+
+def blend_pose_neighbors(frame, before, after):
     if before is not None and after is not None:
-        fraction = (frame_ids[position] - before[0]) / (after[0] - before[0])
+        fraction = (frame - before[0]) / (after[0] - before[0])
         return interpolate_pose(before[1], after[1], fraction), "interpolated"
     available = before if before is not None else after
     return (available[1].copy(), "held") if available is not None else None

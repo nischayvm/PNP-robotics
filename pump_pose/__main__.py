@@ -120,6 +120,24 @@ def parser():
     viewer.add_argument("--sequence", type=Path)
     viewer.add_argument("--depth-dir", type=Path)
     viewer.add_argument("--checkpoint", type=Path)
+
+    video = commands.add_parser("render-video", help="Export the viewer overlay as a headless H.264 MP4")
+    video.add_argument("--frames", required=True, type=Path, help="RGB image folder or video file")
+    video.add_argument("--depth-dir", type=Path, help="Aligned 16-bit metric PNGs (auto-detects depth or metric_depth)")
+    video.add_argument("--intrinsics", required=True, type=Path, help="3x3 camera intrinsics text file")
+    video.add_argument("--mesh", type=Path, help="Object mesh for the tint (required unless --no-mesh)")
+    video.add_argument("--mesh-scale", type=positive_float, default=0.001, help="Convert mesh units to meters (default: 0.001)")
+    video.add_argument("--anchor", required=True, type=float, nargs=3, metavar=("X", "Y", "Z"),
+                       help="Pump-root anchor in meters")
+    video.add_argument("--start", type=int, help="First frame ID, inclusive")
+    video.add_argument("--end", type=int, help="Last frame ID, inclusive")
+    video.add_argument("--out", required=True, type=Path, help="Output MP4")
+    video.add_argument("--fps", type=positive_float, default=30)
+    video.add_argument("--ffmpeg", help="FFmpeg executable (defaults to PATH)")
+    video.add_argument("--no-mesh", action="store_true")
+    video.add_argument("--no-axes", action="store_true")
+    video.add_argument("--no-readout", action="store_true")
+    add_inference(video)
     return root
 
 
@@ -137,6 +155,10 @@ def main():
             decode_depth(args.sequence.resolve(), args.out.resolve())
         elif args.command == "predict":
             predict_command(args)
+        elif args.command == "render-video":
+            from .render_video import render_video
+
+            render_video(args)
         else:
             from .training import evaluate, train
 
