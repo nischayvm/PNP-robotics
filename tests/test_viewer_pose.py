@@ -1,13 +1,55 @@
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 
 from pump_pose.viewer import Viewer
-from pump_pose.viewer_geometry import fill_pose, interpolate_pose, project_triad, slerp
+from pump_pose.viewer_geometry import (
+    display_quaternion, fill_pose, interpolate_pose, minimum_axis_tip, project_triad, slerp,
+)
 
 
 class ViewerPoseTest(unittest.TestCase):
+    def test_readout_quaternion_uses_wxyz_order(self):
+        np.testing.assert_allclose(display_quaternion(np.eye(3)), [1, 0, 0, 0])
+        rotation = cv2.Rodrigues(np.array([0., 0., np.pi / 2]))[0]
+        expected = np.array([np.sqrt(0.5), 0, 0, np.sqrt(0.5)])
+        np.testing.assert_allclose(display_quaternion(rotation), expected, atol=1e-10)
+        with patch("pump_pose.viewer_geometry.rotation_quaternion", return_value=-expected):
+            result = display_quaternion(rotation)
+        self.assertGreaterEqual(result[0], 0)
+        np.testing.assert_allclose(result, expected, atol=1e-10)
+
+    def test_readout_quaternion_is_normalized_for_random_rotations(self):
+        for vector in np.random.default_rng(19).normal(size=(25, 3)) * np.pi:
+            result = display_quaternion(cv2.Rodrigues(vector)[0])
+            self.assertGreaterEqual(result[0], 0)
+            self.assertAlmostEqual(np.linalg.norm(result), 1.0)
+
+    def test_minimum_projected_length_preserves_axis_direction(self):
+        origin = np.array([10.5, 20.5])
+        tip = origin + [3, 4]
+        result = minimum_axis_tip(origin, tip)
+        np.testing.assert_allclose(result - origin, [21.6, 28.8])
+        np.testing.assert_allclose(tip - origin, [3, 4])
+        long_tip = origin + [0, 40]
+        np.testing.assert_array_equal(minimum_axis_tip(origin, long_tip), long_tip)
+        np.testing.assert_array_equal(minimum_axis_tip(origin, origin), origin)
+
+    def test_occluded_and_estimated_triads_use_55_percent_opacity(self):
+        viewer = Viewer.__new__(Viewer)
+        canvas = np.full((120, 120, 3), 55, dtype=np.uint8)
+        pixels = np.array([[50., 50.], [60., 50.], [50., 70.], [45., 45.]])
+        depths = np.array([1., 1., 1., 1.1])
+        self.assertTrue(canvas.flags.c_contiguous)
+        for occluded, estimated in ((False, False), (True, False), (False, True)):
+            image = canvas.copy()
+            viewer.draw_triad(image, (pixels, depths, occluded), canvas.shape[:2], estimated)
+            np.testing.assert_array_equal(image[50, 50], [165] * 3 if occluded or estimated else [255] * 3)
+            self.assertFalse(np.array_equal(image[50, 77], canvas[50, 77]))
+
     def test_project_anchor_and_axis_endpoints(self):
         k = np.array([[200, 0, 320], [0, 300, 240], [0, 0, 1]])
         pose = np.array([[0, -1, 0, 0.2], [1, 0, 0, -0.1],

@@ -25,6 +25,22 @@ def rotation_quaternion(rotation):
     return np.r_[np.cos(angle / 2), xyz]
 
 
+def display_quaternion(rotation):
+    """Return a unit quaternion with a nonnegative scalar part."""
+    quaternion = rotation_quaternion(rotation)
+    quaternion /= np.linalg.norm(quaternion)
+    return -quaternion if quaternion[0] < 0 else quaternion
+
+
+def minimum_axis_tip(origin, tip, minimum=36):
+    """Extend a short projected axis without changing its screen direction."""
+    delta = tip - origin
+    length = np.hypot(*delta)
+    if 0 < length < minimum:
+        return origin + (delta / length) * minimum
+    return tip
+
+
 def slerp(first, second, fraction):
     """Interpolate quaternions in (w, x, y, z) order on the shorter arc."""
     dot = float(first @ second)

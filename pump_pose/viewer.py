@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from .data import STRIDE, Sequence, decode_depth, make_overlay, pixel_rays, write_json
-from .viewer_geometry import fill_pose, project_triad
+from .viewer_geometry import display_quaternion, fill_pose, minimum_axis_tip, project_triad
 
 BG = "#121821"
 PANEL = "#1b2532"
@@ -18,8 +18,11 @@ INSET = "#101722"
 FG = "#eef2f7"
 MUTED = "#a7bacb"
 ACCENT = "#66dfbd"
-AXIS_COLORS = ("#ff4d58", "#53e378", "#4592ff")
-MUTED_AXES = ("#c37d84", "#78b38a", "#7d9dcd")
+AXIS_COLORS = ((255, 77, 88), (83, 227, 120), (69, 146, 255))
+AXIS_OUTLINE = (16, 23, 34)
+AXIS_LENGTH_MM = 80
+AXIS_SHIFT = 4
+AXIS_SCALE = 1 << AXIS_SHIFT
 
 
 class Viewer:
@@ -56,8 +59,10 @@ class Viewer:
         self.fps = tk.StringVar(value="12")
         self.show_mask = tk.BooleanVar(value=True)
         self.fill_missing = tk.BooleanVar(value=True)
-        self.axis_length_mm = tk.StringVar(value="40")
-        self.axis_length_m = 0.04
+        self.axis_length_mm = tk.StringVar(value=str(AXIS_LENGTH_MM))
+        self.axis_length_m = AXIS_LENGTH_MM / 1000
+        self.pose_text = tk.StringVar()
+        self.pose_source_text = tk.StringVar()
         self.seek_value = tk.DoubleVar(value=0)
         self.frame_value = tk.StringVar(value="000000")
         self.sequence_text = tk.StringVar(value="No sequence loaded")
@@ -95,8 +100,30 @@ class Viewer:
         self.label(header, "Pump Base Pose", size=24, bg=BG, bold=True).pack(side="left")
         self.label(header, variable=self.sequence_text, color=MUTED, bg=BG).pack(side="right")
 
-        sidebar = tk.Frame(self.root, bg=PANEL, padx=13, pady=12, width=285)
-        sidebar.grid(row=1, column=0, padx=(14, 8), sticky="ns")
+        sidebar_panel = tk.Frame(self.root, bg=PANEL, width=285)
+        sidebar_panel.grid(row=1, column=0, padx=(14, 8), sticky="ns")
+        controls = tk.Canvas(sidebar_panel, bg=PANEL, width=274, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(sidebar_panel, orient="vertical", command=controls.yview)
+        controls.configure(yscrollcommand=scrollbar.set)
+        sidebar = tk.Frame(controls, bg=PANEL, padx=13, pady=6)
+        controls_content = controls.create_window((0, 0), window=sidebar, anchor="nw")
+        controls.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        sidebar_panel.rowconfigure(0, weight=1)
+        sidebar_panel.columnconfigure(0, weight=1)
+        sidebar.bind("<Configure>", lambda _event: controls.configure(scrollregion=controls.bbox("all")))
+        controls.bind("<Configure>", lambda event: controls.itemconfigure(controls_content, width=event.width))
+
+        def scroll_sidebar(event):
+            widget = event.widget
+            while widget is not None:
+                if widget is controls:
+                    controls.yview_scroll(-int(event.delta / 120), "units")
+                    return "break"
+                widget = widget.master
+            return None
+
+        self.root.bind("<MouseWheel>", scroll_sidebar, add="+")
         self.section(sidebar, "Sequence")
         self.button(sidebar, "Open sequence", self.pick_sequence, "Accent.TButton")
         self.label(sidebar, variable=self.depth_text, color=MUTED, wrap=248).pack(anchor="w", pady=(6, 2))
@@ -134,6 +161,18 @@ class Viewer:
         length.pack(side="right")
         length.bind("<Return>", self.apply_axis_length)
         length.bind("<FocusOut>", self.apply_axis_length)
+
+        pose_panel = tk.Frame(sidebar_panel, bg=PANEL, padx=13, pady=5)
+        pose_panel.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.section(pose_panel, "Pose")
+        tk.Label(pose_panel, textvariable=self.pose_text, fg=FG, bg=PANEL,
+                 font=("Consolas", 9), justify="left", anchor="w").pack(fill="x")
+        pose_footer = tk.Frame(pose_panel, bg=PANEL)
+        pose_footer.pack(fill="x", pady=(4, 0))
+        self.label(pose_footer, variable=self.pose_source_text, color=MUTED).pack(side="left")
+        self.copy_button = ttk.Button(pose_footer, text="Copy pose", command=self.copy_pose)
+        self.copy_button.pack(side="right")
+        self.update_pose_readout(None, None)
 
         workspace = tk.Frame(self.root, bg=BG, padx=6)
         workspace.grid(row=1, column=1, sticky="nsew", padx=(0, 14))
@@ -655,6 +694,31 @@ class Viewer:
                 return fill
         return pose, None
 
+    def update_pose_readout(self, pose, estimate):
+        source = "—" if pose is None else (estimate or "measured")
+        self.pose_source_text.set(source)
+        self.copy_button.configure(state="normal" if pose is not None else "disabled")
+        quaternion = display_quaternion(pose[:3, :3]) if pose is not None else [None] * 4
+        translation = pose[:3, 3] * 1000 if pose is not None else [None] * 3
+        values = [f"{value:+.6f}" if value is not None else "—" for value in quaternion]
+        lengths = [f"{value:+.3f}" if value is not None else "—" for value in translation]
+        self.pose_text.set(
+            f"qw {values[0]:>9}  qx {values[1]:>9}\n"
+            f"qy {values[2]:>9}  qz {values[3]:>9}\n"
+            f"tx {lengths[0]:>9}  ty {lengths[1]:>9}\n"
+            f"tz {lengths[2]:>9}  (mm)"
+        )
+
+    def copy_pose(self):
+        pose, _ = self.frame_pose()
+        pose, estimate = self.display_pose(pose)
+        if pose is None:
+            return
+        values = (*display_quaternion(pose[:3, :3]), *pose[:3, 3])
+        fields = [f"{self.current_frame():06d}", *(f"{value:.6f}" for value in values), estimate or "measured"]
+        self.root.clipboard_clear()
+        self.root.clipboard_append(",".join(fields))
+
     def base_mask(self, mask):
         if mask is not None:
             height, width = self.sequence.shape
@@ -674,30 +738,50 @@ class Viewer:
         occluded = self.depth is not None and 0 < self.depth[v, u] < depths[0] - 0.015
         return pixels, depths, occluded
 
-    def draw_triad(self, canvas, anchor, bounds, image_shape):
+    def draw_triad(self, image, anchor, image_shape, estimated):
         pixels, depths, occluded = anchor
-        x, y, width, height = bounds
+        height, width = image.shape[:2]
         ih, iw = image_shape
-        positions = pixels * [width / iw, height / ih] + [x, y]
-        origin = tuple(np.rint(positions[0]).astype(int))
-        colors = MUTED_AXES if occluded else AXIS_COLORS
-        dash = (4, 3) if occluded else ()
+        positions = pixels * [width / iw, height / ih]
+        origin = positions[0]
+        view = 0, 0, width * AXIS_SCALE, height * AXIS_SCALE
+        origin_fixed = tuple(np.rint(origin * AXIS_SCALE).astype(int))
+        overlay = image.copy() if occluded or estimated else image
         for axis in np.argsort(-depths[1:]):
             endpoint = positions[axis + 1]
             if not np.isfinite(endpoint).all():
                 continue
-            target = tuple(np.rint(np.clip(endpoint, -10**8, 10**8)).astype(int))
-            visible, first, last = cv2.clipLine(bounds, origin, target)
+            endpoint = minimum_axis_tip(origin, endpoint)
+            target = tuple(np.rint(np.clip(endpoint * AXIS_SCALE, -10**8, 10**8)).astype(int))
+            visible, first, last = cv2.clipLine(view, origin_fixed, target)
             if not visible or first == last:
                 continue
-            arrow = "last" if target == last else "none"
-            canvas.create_line(*first, *last, fill=INSET, width=5, arrow=arrow,
-                               arrowshape=(10, 12, 6), dash=dash)
-            canvas.create_line(*first, *last, fill=colors[axis], width=2, arrow=arrow,
-                               arrowshape=(8, 10, 4), dash=dash)
-        px, py = positions[0]
-        canvas.create_oval(px - 3, py - 3, px + 3, py + 3, outline=INSET,
-                           width=2, fill=MUTED if occluded else FG)
+            color = AXIS_COLORS[axis]
+            if target == last:
+                delta = endpoint - origin
+                length = np.hypot(*delta)
+                for ink, stroke in ((AXIS_OUTLINE, 5), (color, 3)):
+                    cv2.arrowedLine(overlay, first, last, ink, stroke, cv2.LINE_AA, AXIS_SHIFT, 9 / length)
+                label = "XYZ"[axis]
+                label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 2)
+                label_center = endpoint + delta / length * 10
+                label_origin = tuple(np.rint(label_center + [-label_size[0] / 2, label_size[1] / 2]).astype(int))
+                self.draw_axis_text(overlay, label, label_origin, color)
+            else:
+                for ink, stroke in ((AXIS_OUTLINE, 5), (color, 3)):
+                    cv2.line(overlay, first, last, ink, stroke, cv2.LINE_AA, AXIS_SHIFT)
+        cv2.circle(overlay, origin_fixed, 5 * AXIS_SCALE, AXIS_OUTLINE, -1, cv2.LINE_AA, AXIS_SHIFT)
+        cv2.circle(overlay, origin_fixed, 4 * AXIS_SCALE, (255, 255, 255), -1, cv2.LINE_AA, AXIS_SHIFT)
+        if occluded:
+            point = tuple(np.rint(origin + [7, 15]).astype(int))
+            self.draw_axis_text(overlay, "hidden", point, (255, 255, 255))
+        if overlay is not image:
+            cv2.addWeighted(overlay, 0.55, image, 0.45, 0, dst=image)
+
+    @staticmethod
+    def draw_axis_text(image, text, origin, color):
+        cv2.putText(image, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.42, AXIS_OUTLINE, 4, cv2.LINE_AA)
+        cv2.putText(image, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 2, cv2.LINE_AA)
 
     def draw(self):
         if not hasattr(self, "depth_canvas"):
@@ -705,6 +789,7 @@ class Viewer:
         self.layout.clear()
         pose, mask = self.frame_pose()
         pose, estimate = self.display_pose(pose)
+        self.update_pose_readout(pose, estimate)
         anchor = self.anchor_triad(pose)
         visible_mask = self.base_mask(mask) if self.sequence and self.show_mask.get() else None
         for key, image in (("rgb", self.rgb), ("depth", self.depth_color)):
@@ -724,6 +809,8 @@ class Viewer:
             scaled = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA if ratio < 1 else cv2.INTER_LINEAR)
             if estimate is not None:
                 scaled = cv2.convertScaleAbs(scaled, alpha=0.64)
+            if anchor is not None:
+                self.draw_triad(scaled, anchor, (ih, iw), estimate is not None)
             ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + scaled.tobytes()
             photo = tk.PhotoImage(data=ppm, format="PPM")
             self.photos[key] = photo
@@ -737,8 +824,6 @@ class Viewer:
                     canvas.create_line(*xy, fill=ACCENT, width=2)
                 for px, py in xy:
                     canvas.create_oval(px - 3, py - 3, px + 3, py + 3, fill=ACCENT, outline=INSET)
-            if anchor is not None:
-                self.draw_triad(canvas, anchor, (x, y, w, h), (ih, iw))
             label_y = y + 12
             if estimate is not None:
                 canvas.create_text(x + 10, label_y, text=f"Estimated ({estimate})", anchor="nw",
