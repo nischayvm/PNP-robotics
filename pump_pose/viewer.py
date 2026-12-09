@@ -2,13 +2,15 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+from threading import Event
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
 import numpy as np
 
-from .data import STRIDE, Sequence, decode_depth, make_overlay, pixel_rays, project, write_json
+from .data import STRIDE, Sequence, decode_depth, make_overlay, pixel_rays, write_json
+from .viewer_geometry import fill_pose, project_triad
 
 BG = "#121821"
 PANEL = "#1b2532"
@@ -16,6 +18,8 @@ INSET = "#101722"
 FG = "#eef2f7"
 MUTED = "#a7bacb"
 ACCENT = "#66dfbd"
+AXIS_COLORS = ("#ff4d58", "#53e378", "#4592ff")
+MUTED_AXES = ("#c37d84", "#78b38a", "#7d9dcd")
 
 
 class Viewer:
@@ -34,6 +38,9 @@ class Viewer:
         self.play_timer = None
         self.index = 0
         self.entries = OrderedDict()
+        self.observed_poses = {}
+        self.pose_fills = {}
+        self.fill_task = None
         self.generation = 0
         self.task = None
         self.extracting = None
@@ -48,6 +55,9 @@ class Viewer:
         self.fit_mm = tk.StringVar(value="15")
         self.fps = tk.StringVar(value="12")
         self.show_mask = tk.BooleanVar(value=True)
+        self.fill_missing = tk.BooleanVar(value=True)
+        self.axis_length_mm = tk.StringVar(value="40")
+        self.axis_length_m = 0.04
         self.seek_value = tk.DoubleVar(value=0)
         self.frame_value = tk.StringVar(value="000000")
         self.sequence_text = tk.StringVar(value="No sequence loaded")
@@ -109,12 +119,21 @@ class Viewer:
             widget.grid(row=1, column=column, sticky="ew", padx=(0, 3))
         self.button(sidebar, "Apply pose settings", self.apply_settings)
         ttk.Checkbutton(sidebar, text="Show base mask", variable=self.show_mask, command=self.draw).pack(anchor="w", pady=(3, 0))
+        ttk.Checkbutton(sidebar, text="Fill missing poses", variable=self.fill_missing,
+                        command=self.toggle_fill).pack(anchor="w")
 
         self.section(sidebar, "Anchor")
         self.button_row(sidebar, ("Outline base", self.start_outline), ("Use outline", self.finish_outline))
         self.button_row(sidebar, ("Pick point", self.start_anchor), ("Clear", self.clear))
         self.label(sidebar, variable=self.anchor_text, color=MUTED, wrap=248).pack(anchor="w", pady=(6, 3))
         self.button_row(sidebar, ("Save anchor", self.save_anchor), ("Load anchor", self.load_anchor))
+        axis = tk.Frame(sidebar, bg=PANEL)
+        axis.pack(fill="x", pady=(6, 0))
+        self.label(axis, "Axis length mm", color=MUTED).pack(side="left")
+        length = ttk.Entry(axis, width=8, textvariable=self.axis_length_mm)
+        length.pack(side="right")
+        length.bind("<Return>", self.apply_axis_length)
+        length.bind("<FocusOut>", self.apply_axis_length)
 
         workspace = tk.Frame(self.root, bg=BG, padx=6)
         workspace.grid(row=1, column=1, sticky="nsew", padx=(0, 14))
@@ -231,7 +250,32 @@ class Viewer:
 
     def invalidate(self):
         self.entries.clear()
+        self.observed_poses.clear()
+        self.pose_fills.clear()
+        self.cancel_fill()
         self.generation += 1
+
+    def cancel_fill(self):
+        if self.fill_task is not None:
+            self.fill_task[2].set()
+
+    def toggle_fill(self):
+        if not self.fill_missing.get():
+            self.cancel_fill()
+        self.update_pose()
+        self.draw()
+
+    def apply_axis_length(self, _event):
+        try:
+            value = float(self.axis_length_mm.get())
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError
+        except ValueError:
+            self.axis_length_mm.set(f"{self.axis_length_m * 1000:g}")
+            self.info.set("Axis length must be positive.")
+            return
+        self.axis_length_m = value / 1000
+        self.draw()
 
     def apply_settings(self, reset=False):
         try:
@@ -253,6 +297,8 @@ class Viewer:
     def change_frame(self, position):
         if not self.sequence:
             return
+        if position != self.index:
+            self.cancel_fill()
         self.index = min(max(position, 0), len(self.sequence.ids) - 1)
         index = self.current_frame()
         self.seek_value.set(self.index)
@@ -326,7 +372,10 @@ class Viewer:
         if self.index + 1 >= len(self.sequence.ids):
             self.stop()
             return
-        if self.settings[0] == "Saved poses" or self.current_frame() in self.entries:
+        index = self.current_frame()
+        waiting = (self.fill_missing.get() and index in self.observed_poses
+                   and self.observed_poses[index] is None and index not in self.pose_fills)
+        if not waiting and (self.settings[0] == "Saved poses" or index in self.entries):
             self.change_frame(self.index + 1)
         self.play_timer = self.root.after(round(1000 / fps), self.advance, fps)
 
@@ -344,6 +393,11 @@ class Viewer:
 
     def cache(self, index, outcome):
         self.entries[index] = outcome
+        result, _ = outcome
+        self.observed_poses[index] = (
+            np.asarray(result["pose"]) if result["status"] in ("ok", "Saved ground truth")
+            and result["pose"] is not None else None
+        )
         self.entries.move_to_end(index)
         if len(self.entries) > 36:
             self.entries.popitem(last=False)
@@ -354,6 +408,7 @@ class Viewer:
         index = self.current_frame()
         if index in self.entries:
             self.show_status(index)
+            self.schedule_fill(index)
             return
         if self.settings[0] == "Saved poses":
             try:
@@ -362,9 +417,11 @@ class Viewer:
             except (ValueError, OSError) as error:
                 self.cache(index, ({"status": str(error), "pose": None}, None))
             self.show_status(index)
+            self.schedule_fill(index)
         elif self.depth is None:
             self.cache(index, ({"status": "Metric depth is required for inference", "pose": None}, None))
             self.show_status(index)
+            self.schedule_fill(index)
         elif not self.task:
             region = self.outline if index == self.seed_frame else None
             pending = self.executor.submit(self.infer, self.checkpoint, self.settings,
@@ -374,7 +431,55 @@ class Viewer:
         else:
             self.info.set(f"{index:06d}  •  Waiting for inference…")
 
+    def schedule_fill(self, index):
+        if (not self.fill_missing.get() or self.observed_poses[index] is not None
+                or index in self.pose_fills or self.fill_task is not None or self.task is not None):
+            return
+        cancelled = Event()
+        pending = self.executor.submit(
+            self.search_fill, self.sequence, self.index, self.checkpoint, self.settings,
+            self.seed_frame, self.outline, self.observed_poses.copy(), cancelled,
+        )
+        self.fill_task = (self.generation, index, cancelled, pending)
+
+    def search_fill(self, sequence, position, checkpoint, settings, seed, outline, observed, cancelled):
+        def get_pose(index):
+            if index in observed:
+                return observed[index]
+            if settings[0] == "Saved poses":
+                try:
+                    pose = sequence.pose(index)
+                except (ValueError, OSError):
+                    pose = None
+            else:
+                try:
+                    rgb, depth = sequence.rgb(index), sequence.depth(index)
+                except (ValueError, OSError):
+                    pose = None
+                else:
+                    region = outline if index == seed else None
+                    result, _ = self.infer(checkpoint, settings, rgb, depth, sequence.k, region)
+                    pose = np.asarray(result["pose"]) if result["status"] == "ok" else None
+            observed[index] = pose
+            return pose
+
+        return fill_pose(sequence.ids, position, get_pose, cancelled.is_set), observed
+
     def poll(self):
+        if self.fill_task and self.fill_task[3].done():
+            generation, index, cancelled, task = self.fill_task
+            self.fill_task = None
+            if generation == self.generation:
+                try:
+                    fill, observed = task.result()
+                except Exception:
+                    fill, observed = None, {}
+                for frame, pose in observed.items():
+                    self.observed_poses.setdefault(frame, pose)
+                if not cancelled.is_set():
+                    self.pose_fills[index] = fill
+            self.update_pose()
+            self.draw()
         if self.task and self.task[2].done():
             generation, index, task = self.task
             self.task = None
@@ -400,9 +505,10 @@ class Viewer:
         self.root.after(45, self.poll)
 
     def show_status(self, index):
-        if self.mode == "outline":
+        filled = self.fill_missing.get() and self.pose_fills.get(index) is not None
+        if self.mode == "outline" and not filled:
             self.info.set("Click around the base in either pane, then choose Use outline.")
-        elif self.mode == "anchor":
+        elif self.mode == "anchor" and not filled:
             self.info.set("Click a visible base point in either pane.")
         elif index in self.entries:
             result, _ = self.entries[index]
@@ -542,32 +648,64 @@ class Viewer:
         pose = np.asarray(result["pose"]) if result["pose"] is not None else None
         return pose, mask
 
+    def display_pose(self, pose):
+        if pose is None and self.sequence is not None and self.fill_missing.get():
+            fill = self.pose_fills.get(self.current_frame())
+            if fill is not None:
+                return fill
+        return pose, None
+
     def base_mask(self, mask):
         if mask is not None:
             height, width = self.sequence.shape
             return mask[np.arange(height) // STRIDE][:, np.arange(width) // STRIDE]
         return self.outline if self.current_frame() == self.seed_frame else None
 
-    def anchor_pixel(self, pose):
+    def anchor_triad(self, pose):
         if self.anchor is None or pose is None:
             return None
-        camera = pose[:3, :3] @ self.anchor + pose[:3, 3]
-        if camera[2] <= 0:
+        pixels, depths = project_triad(self.sequence.k, pose, self.anchor, self.axis_length_m)
+        if not np.isfinite(pixels[0]).all():
             return None
-        uv = project(self.sequence.k, camera)
-        u, v = (int(round(value)) for value in uv)
+        u, v = (int(round(value)) for value in pixels[0])
         height, width = self.sequence.shape
         if not (0 <= u < width and 0 <= v < height):
             return None
-        occluded = self.depth is not None and 0 < self.depth[v, u] < camera[2] - 0.015
-        return uv, occluded
+        occluded = self.depth is not None and 0 < self.depth[v, u] < depths[0] - 0.015
+        return pixels, depths, occluded
+
+    def draw_triad(self, canvas, anchor, bounds, image_shape):
+        pixels, depths, occluded = anchor
+        x, y, width, height = bounds
+        ih, iw = image_shape
+        positions = pixels * [width / iw, height / ih] + [x, y]
+        origin = tuple(np.rint(positions[0]).astype(int))
+        colors = MUTED_AXES if occluded else AXIS_COLORS
+        dash = (4, 3) if occluded else ()
+        for axis in np.argsort(-depths[1:]):
+            endpoint = positions[axis + 1]
+            if not np.isfinite(endpoint).all():
+                continue
+            target = tuple(np.rint(np.clip(endpoint, -10**8, 10**8)).astype(int))
+            visible, first, last = cv2.clipLine(bounds, origin, target)
+            if not visible or first == last:
+                continue
+            arrow = "last" if target == last else "none"
+            canvas.create_line(*first, *last, fill=INSET, width=5, arrow=arrow,
+                               arrowshape=(10, 12, 6), dash=dash)
+            canvas.create_line(*first, *last, fill=colors[axis], width=2, arrow=arrow,
+                               arrowshape=(8, 10, 4), dash=dash)
+        px, py = positions[0]
+        canvas.create_oval(px - 3, py - 3, px + 3, py + 3, outline=INSET,
+                           width=2, fill=MUTED if occluded else FG)
 
     def draw(self):
         if not hasattr(self, "depth_canvas"):
             return
         self.layout.clear()
         pose, mask = self.frame_pose()
-        anchor = self.anchor_pixel(pose)
+        pose, estimate = self.display_pose(pose)
+        anchor = self.anchor_triad(pose)
         visible_mask = self.base_mask(mask) if self.sequence and self.show_mask.get() else None
         for key, image in (("rgb", self.rgb), ("depth", self.depth_color)):
             canvas = getattr(self, f"{key}_canvas")
@@ -584,6 +722,8 @@ class Viewer:
             if visible_mask is not None and key == "rgb":
                 image = make_overlay(image, visible_mask)
             scaled = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA if ratio < 1 else cv2.INTER_LINEAR)
+            if estimate is not None:
+                scaled = cv2.convertScaleAbs(scaled, alpha=0.64)
             ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + scaled.tobytes()
             photo = tk.PhotoImage(data=ppm, format="PPM")
             self.photos[key] = photo
@@ -598,20 +738,21 @@ class Viewer:
                 for px, py in xy:
                     canvas.create_oval(px - 3, py - 3, px + 3, py + 3, fill=ACCENT, outline=INSET)
             if anchor is not None:
-                (u, v), occluded = anchor
-                px, py = x + u * w / iw, y + v * h / ih
-                color = "#ffd380" if occluded else "#ffffff"
-                canvas.create_oval(px - 8, py - 8, px + 8, py + 8, outline=INSET, width=4)
-                canvas.create_oval(px - 8, py - 8, px + 8, py + 8, outline=color, width=2,
-                                   dash=(3, 2) if occluded else ())
+                self.draw_triad(canvas, anchor, (x, y, w, h), (ih, iw))
+            label_y = y + 12
+            if estimate is not None:
+                canvas.create_text(x + 10, label_y, text=f"Estimated ({estimate})", anchor="nw",
+                                   fill=FG, font=("Segoe UI", 10, "bold"))
+                label_y += 22
             if self.anchor is not None and anchor is None:
                 text = "Anchor out of view" if pose is not None else "Anchor pose unavailable"
-                canvas.create_text(x + 10, y + 12, text=text, anchor="nw", fill=FG, font=("Segoe UI", 10))
-            elif anchor is not None and anchor[1]:
-                canvas.create_text(x + 10, y + 12, text="Anchor occluded", anchor="nw",
+                canvas.create_text(x + 10, label_y, text=text, anchor="nw", fill=FG, font=("Segoe UI", 10))
+            elif anchor is not None and anchor[2]:
+                canvas.create_text(x + 10, label_y, text="Anchor occluded", anchor="nw",
                                    fill="#ffd380", font=("Segoe UI", 10))
 
     def close(self):
+        self.cancel_fill()
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
 
